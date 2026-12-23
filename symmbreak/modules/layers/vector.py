@@ -1,0 +1,140 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+EPS = 1e-9
+
+
+class VNLinear(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(VNLinear, self).__init__()
+        self.map_to_feat = nn.Linear(in_channels, out_channels, bias=False)
+
+    def forward(self, x):
+        """
+        x: point features of shape [B, N_feat, 3, N_samples, ...]
+        """
+        x_out = self.map_to_feat(x.transpose(1, -1)).transpose(1, -1)
+        return x_out
+
+
+class VNLeakyReLU(nn.Module):
+    def __init__(self, in_channels, share_nonlinearity=False, negative_slope=0.2):
+        super(VNLeakyReLU, self).__init__()
+        if share_nonlinearity:
+            self.map_to_dir = nn.Linear(in_channels, 1, bias=False)
+        else:
+            self.map_to_dir = nn.Linear(in_channels, in_channels, bias=False)
+        self.negative_slope = negative_slope
+
+    def forward(self, x):
+        """
+        x: point features of shape [B, N_feat, 3, N_samples, ...]
+        """
+        d = self.map_to_dir(x.transpose(1, -1)).transpose(1, -1)
+        dotprod = (x * d).sum(2, keepdim=True)
+        mask = (dotprod >= 0).float()
+        d_norm_sq = (d * d).sum(2, keepdim=True)
+        x_out = self.negative_slope * x + (1 - self.negative_slope) * (
+            mask * x + (1 - mask) * (x - (dotprod / (d_norm_sq + EPS)) * d)
+        )
+        return x_out
+
+
+class VNLinearLeakyReLU(nn.Module):
+    def __init__(
+        self, in_channels, out_channels, dim=5, share_nonlinearity=False, negative_slope=0.2
+    ):
+        super(VNLinearLeakyReLU, self).__init__()
+        self.dim = dim
+        self.negative_slope = negative_slope
+
+        self.map_to_feat = nn.Linear(in_channels, out_channels, bias=False)
+        if share_nonlinearity:
+            self.map_to_dir = nn.Linear(in_channels, 1, bias=False)
+        else:
+            self.map_to_dir = nn.Linear(in_channels, out_channels, bias=False)
+
+    def forward(self, x):
+        """
+        x: point features of shape [B, N_feat, 3, N_samples, ...]
+        """
+        p = self.map_to_feat(x.transpose(1, -1)).transpose(1, -1)
+        p = F.normalize(p + EPS, p=2, dim=2)
+        d = self.map_to_dir(x.transpose(1, -1)).transpose(1, -1)
+
+        dotprod = (p * d).sum(2, keepdims=True)
+        mask = (dotprod >= 0).float()
+        d_norm_sq = (d * d).sum(2, keepdims=True)
+        x_out = self.negative_slope * p + (1 - self.negative_slope) * (
+            mask * p + (1 - mask) * (p - (dotprod / (d_norm_sq + EPS)) * d)
+        )
+        return x_out
+
+
+class VNStdFeature(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        dim=4,
+        normalize_frame=False,
+        share_nonlinearity=False,
+        negative_slope=0.2,
+    ):
+        super(VNStdFeature, self).__init__()
+        self.dim = dim
+        self.normalize_frame = normalize_frame
+
+        self.vn1 = VNLinearLeakyReLU(
+            in_channels,
+            in_channels // 2,
+            dim=dim,
+            share_nonlinearity=share_nonlinearity,
+            negative_slope=negative_slope,
+        )
+        self.vn2 = VNLinearLeakyReLU(
+            in_channels // 2,
+            in_channels // 4,
+            dim=dim,
+            share_nonlinearity=share_nonlinearity,
+            negative_slope=negative_slope,
+        )
+        if normalize_frame:
+            self.vn_lin = nn.Linear(in_channels // 4, 2, bias=False)
+        else:
+            self.vn_lin = nn.Linear(in_channels // 4, 3, bias=False)
+
+    def forward(self, x):
+        """
+        x: point features of shape [B, N_feat, 3, N_samples, ...]
+        """
+
+        z0 = x
+        z0 = self.vn1(z0)
+        z0 = self.vn2(z0)
+        z0 = self.vn_lin(z0.transpose(1, -1)).transpose(1, -1)
+
+        if self.normalize_frame:
+            v1 = z0[:, 0, :]
+            v1_norm = torch.sqrt((v1 * v1 + EPS).sum(1, keepdims=True))
+            u1 = v1 / (v1_norm + EPS)
+            v2 = z0[:, 1, :]
+            v2 = v2 - (v2 * u1).sum(1, keepdims=True) * u1
+            v2_norm = torch.sqrt((v2 * v2 + EPS).sum(1, keepdims=True))
+            u2 = v2 / (v2_norm + EPS)
+
+            # A right-handed third axis preserves the sign of a reflection.
+            u3 = torch.cross(u1, u2, dim=1)
+            z0 = torch.stack([u1, u2, u3], dim=1).transpose(1, 2)
+        else:
+            z0 = z0.transpose(1, 2)
+
+        if self.dim == 4:
+            x_std = torch.einsum("bijm,bjkm->bikm", x, z0)
+        elif self.dim == 3:
+            x_std = torch.einsum("bij,bjk->bik", x, z0)
+        elif self.dim == 5:
+            x_std = torch.einsum("bijmn,bjkmn->bikmn", x, z0)
+        else:
+            raise NotImplementedError
+        return x_std, z0

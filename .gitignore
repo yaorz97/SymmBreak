@@ -1,0 +1,36 @@
+# Python, native build products and local tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.so
+*.pyd
+*.o
+*.a
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.vscode/
+.idea/
+.DS_Store
+.env
+.env.*
+*.log
+
+# Data, predictions and pretrained models are distributed separately.
+/datasets/
+/weights/
+/pretrain/*
+!/pretrain/README.md
+/results/
+/output/
+*.pth
+*.pth.tar
+*.pt
+*.npy
+*.npz
+*.ply
+*.zip
+*.tgz
+*.ckpt
